@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MATRIX RUNNER</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    font-family: 'Courier New', monospace;
+    overflow: hidden;
+  }
+  
+  #game-container {
+    position: relative;
+    width: 800px;
+    height: 300px;
+    max-width: 100vw;
+  }
+  
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    border: 2px solid #0f0;
+    box-shadow: 0 0 20px #0f0, inset 0 0 20px rgba(0, 255, 0, 0.1);
+    image-rendering: pixelated;
+  }
+  
+  #hud {
+    position: absolute;
+    top: 10px;
+    right: 15px;
+    color: #0f0;
+    font-size: 18px;
+    text-shadow: 0 0 8px #0f0;
+    font-weight: bold;
+    letter-spacing: 2px;
+    user-select: none;
+  }
+  
+  #hint {
+    position: absolute;
+    bottom: 10px;
+    left: 15px;
+    color: rgba(0, 255, 0, 0.5);
+    font-size: 12px;
+    letter-spacing: 1px;
+    user-select: none;
+  }
+  
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    background: rgba(0, 0, 0, 0.85);
+    color: #0f0;
+    text-shadow: 0 0 10px #0f0;
+    text-align: center;
+    gap: 20px;
+    transition: opacity 0.3s;
+    z-index: 10;
+  }
+  
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  
+  #overlay h1 {
+    font-size: 42px;
+    letter-spacing: 6px;
+    animation: glow 1.5s ease-in-out infinite alternate;
+  }
+  
+  #overlay p {
+    font-size: 16px;
+    letter-spacing: 2px;
+    opacity: 0.8;
+  }
+  
+  #overlay .score-final {
+    font-size: 24px;
+    letter-spacing: 3px;
+  }
+  
+  @keyframes glow {
+    from { text-shadow: 0 0 10px #0f0, 0 0 20px #0f0; }
+    to { text-shadow: 0 0 20px #0f0, 0 0 40px #0f0, 0 0 60px #0f0; }
+  }
+</style>
+</head>
+<body>
+<div id="game-container">
+  <canvas id="game" width="800" height="300"></canvas>
+  <div id="hud">SCORE: 00000</div>
+  <div id="hint">SPACE / TAP — ПРЫЖОК</div>
+  <div id="overlay">
+    <h1>MATRIX RUNNER</h1>
+    <p>ПРОБЕЛ / ТАП — ПРЫЖОК</p>
+    <p style="font-size:13px;opacity:0.6">Прыгай через ЯМЫ • Не прыгай под ВИСЯЩИМИ ЦИФРАМИ</p>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const hud = document.getElementById('hud');
+  const overlay = document.getElementById('overlay');
+
+  const W = canvas.width;
+  const H = canvas.height;
+  const GROUND_Y = H - 60;
+  const GROUND_THICKNESS = 60;
+
+  const chars = '0123456789アイウエオカキクケコサシスセソタチツテトナニヌネノ';
+
+  // ==========================================================
+  // ПРЕДРЕНДЕР: статичные/полустатичные слои в offscreen canvas
+  // ==========================================================
+
+  // 1) Слой пола — рисуется один раз, потом просто копируется
+  const groundCanvas = document.createElement('canvas');
+  groundCanvas.width = W;
+  groundCanvas.height = H;
+  const gctx = groundCanvas.getContext('2d');
+
+  function prerenderGround() {
+    // Градиент толщи
+    const grad = gctx.createLinearGradient(0, GROUND_Y, 0, H);
+    grad.addColorStop(0, 'rgba(0, 255, 0, 0.22)');
+    grad.addColorStop(1, 'rgba(0, 255, 0, 0.03)');
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, GROUND_Y, W, GROUND_THICKNESS);
+
+    // Яркая линия поверхности (однократный shadowBlur — не в кадре!)
+    gctx.strokeStyle = '#0f0';
+    gctx.lineWidth = 3;
+    gctx.shadowColor = '#0f0';
+    gctx.shadowBlur = 15;
+    gctx.beginPath();
+    gctx.moveTo(0, GROUND_Y);
+    gctx.lineTo(W, GROUND_Y);
+    gctx.stroke();
+    gctx.shadowBlur = 0;
+
+    // Светлая кромка
+    gctx.strokeStyle = 'rgba(150, 255, 150, 0.7)';
+    gctx.lineWidth = 1;
+    gctx.beginPath();
+    gctx.moveTo(0, GROUND_Y - 1);
+    gctx.lineTo(W, GROUND_Y - 1);
+    gctx.stroke();
+
+    // Цифровая штриховка — фиксированная, без Math.random() каждый кадр
+    gctx.font = '10px monospace';
+    gctx.fillStyle = 'rgba(0, 255, 0, 0.28)';
+    for (let x = 0; x < W; x += 30) {
+      gctx.fillText('01', x, GROUND_Y + 16);
+      gctx.fillText('10', x + 15, GROUND_Y + 32);
+      gctx.fillText('01', x + 5, GROUND_Y + 46);
+    }
+  }
+  prerenderGround();
+
+  // 2) Тайл фона (две полосы цифр для прокрутки) — предрендерим
+  // Используем одну широкую полосу-тайл и прокручиваем её дважды (бесшовно)
+  const BG_TILE_W = 800;         // ширина тайла
+  const BG_TILE_H = H;
+  const bgTile = document.createElement('canvas');
+  bgTile.width = BG_TILE_W;
+  bgTile.height = BG_TILE_H;
+  const bctx = bgTile.getContext('2d');
+
+  function prerenderBgTile() {
+    bctx.clearRect(0, 0, BG_TILE_W, BG_TILE_H);
+    bctx.font = 'bold 16px monospace';
+    bctx.textBaseline = 'top';
+
+    // Первая "дорога" — яркие головы, тусклые хвосты
+    for (let i = 0; i < BG_TILE_W / 16; i++) {
+      const x = i * 16;
+      const headY = (i * 37 + 40) % BG_TILE_H;
+      const tailLen = 6 + (i * 13) % 6;
+
+      for (let k = 0; k < tailLen; k++) {
+        const y = headY - k * 16;
+        if (y < -16 || y > BG_TILE_H) continue;
+        const ch = chars[(i * 7 + k * 3) % chars.length];
+        if (k === 0) {
+          bctx.fillStyle = 'rgba(200, 255, 200, 0.85)';
+          bctx.shadowColor = '#0f0';
+          bctx.shadowBlur = 6;
+        } else {
+          const a = (1 - k / tailLen) * 0.45;
+          bctx.fillStyle = `rgba(0, 255, 0, ${a})`;
+          bctx.shadowBlur = 0;
+        }
+        bctx.fillText(ch, x, y);
+      }
+      bctx.shadowBlur = 0;
+    }
+  }
+  prerenderBgTile();
+
+  // ==========================================================
+  // Дождь в фоне — прокрутка готового тайла (2 копии = бесшовно)
+  // ==========================================================
+  let bgScrollY = 0;
+
+  function drawMatrixBg(dt) {
+    // Затемнение-шлейф
+    ctx.fillStyle = 'rgba(0, 4, 0, 0.18)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Прокрутка готового тайла по вертикали
+    bgScrollY = (bgScrollY + 60 * dt) % BG_TILE_H; // 60 px/сек
+    const y1 = bgScrollY;
+    const y2 = y1 - BG_TILE_H;
+
+    ctx.globalAlpha = 0.85;
+    ctx.drawImage(bgTile, 0, y1);
+    ctx.drawImage(bgTile, 0, y2);
+    ctx.globalAlpha = 1;
+  }
+
+  // ==========================================================
+  // Игровые объекты
+  // ==========================================================
+  const player = {
+    x: 80,
+    footY: GROUND_Y,
+    w: 34,
+    h: 48,
+    vy: 0,
+    jumping: false,
+    ducking: false,
+    frame: [
+      " 0000 ",
+      "0    0",
+      "0 00 0",
+      "0    0",
+      " 0000 ",
+      "  00  ",
+      " 0000 ",
+      "0    0",
+      "  00  "
+    ],
+    duckFrame: [
+      " 0000 ",
+      "0    0",
+      "0 00 0",
+      " 0000 "
+    ]
+  };
+
+  function playerTop() {
+    if (player.ducking) return player.footY - 26;
+    return player.footY - player.h;
+  }
+
+  const GRAVITY = 0.7;
+  const JUMP_VELOCITY = -13;
+
+  let obstacles = [];
+  let particles = [];
+  let score = 0;
+  let highScore = 0;
+  let speed = 6;
+  const baseSpeed = 6;
+  let spawnTimer = 0;
+  let gameState = 'menu';
+  let frameCount = 0;
+  let lastObstacleType = null;
+
+  function resetGame() {
+    obstacles = [];
+    particles = [];
+    score = 0;
+    speed = baseSpeed;
+    spawnTimer = 0;
+    player.footY = GROUND_Y;
+    player.vy = 0;
+    player.jumping = false;
+    player.ducking = false;
+    frameCount = 0;
+    lastObstacleType = null;
+  }
+
+  function jump() {
+    if (gameState === 'menu' || gameState === 'over') {
+      resetGame();
+      gameState = 'playing';
+      overlay.classList.add('hidden');
+      return;
+    }
+    if (gameState === 'playing' && !player.jumping) {
+      player.vy = JUMP_VELOCITY;
+      player.jumping = true;
+      spawnJumpParticles();
+    }
+  }
+
+  function spawnJumpParticles() {
+    // Частицы — не более 6, чтобы не раздувать массив
+    for (let i = 0; i < 6; i++) {
+      particles.push({
+        x: player.x + player.w / 2,
+        y: player.footY,
+        vx: (Math.random() - 0.5) * 4,
+        vy: -Math.random() * 3,
+        life: 1,
+        ch: chars[Math.floor(Math.random() * chars.length)]
+      });
+    }
+  }
+
+  // ---------- Спавн препятствий ----------
+  function spawnObstacle() {
+    const types = ['ground', 'air', 'pit'];
+    let type = types[Math.floor(Math.random() * types.length)];
+    if (type === lastObstacleType) {
+      type = types[(types.indexOf(type) + 1 + Math.floor(Math.random() * 2)) % types.length];
+    }
+    lastObstacleType = type;
+
+    if (type === 'ground') {
+      const w = 30 + Math.random() * 20;
+      const h = 38 + Math.random() * 22;
+      obstacles.push({
+        type: 'ground',
+        x: W, w, h,
+        y: GROUND_Y - h,
+        digits: makeDigits(w, h),
+        passed: false
+      });
+    } else if (type === 'air') {
+      const w = 40 + Math.random() * 30;
+      const h = 30 + Math.random() * 15;
+      const bottomY = GROUND_Y - player.h - 6 - Math.random() * 8;
+      obstacles.push({
+        type: 'air',
+        x: W, w, h,
+        y: bottomY - h,
+        digits: makeDigits(w, h),
+        passed: false
+      });
+    } else {
+      const w = 50 + Math.random() * 40;
+      obstacles.push({
+        type: 'pit',
+        x: W,
+        w, h: GROUND_THICKNESS,
+        y: GROUND_Y,
+        passed: false
+      });
+    }
+  }
+
+  function makeDigits(w, h) {
+    const cols = Math.max(2, Math.floor(w / 7));
+    const rows = Math.max(2, Math.floor(h / 14));
+    const arr = [];
+    for (let r = 0; r < rows; r++) {
+      let line = '';
+      for (let c = 0; c < cols; c++) {
+        line += Math.floor(Math.random() * 10);
+      }
+      arr.push(line);
+    }
+    return arr;
+  }
+
+  // ---------- Отрисовка ----------
+  // Пол — одним drawImage готового слоя (вместо множества операций)
+  function drawGround() {
+    ctx.drawImage(groundCanvas, 0, 0);
+  }
+
+  // Ямы: рисуем без Math.random() в кадре, используя предзаготовленные символы
+  const pitDigitsCache = [];
+  for (let i = 0; i < 8; i++) pitDigitsCache.push(String(i));
+
+  function drawPits() {
+    for (const o of obstacles) {
+      if (o.type !== 'pit') continue;
+
+      ctx.fillStyle = '#000';
+      ctx.fillRect(o.x, GROUND_Y - 1, o.w, GROUND_THICKNESS + 2);
+
+      // Неоновые края без shadowBlur — используем две линии
+      ctx.strokeStyle = 'rgba(0, 255, 0, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(o.x, GROUND_Y - 1);
+      ctx.lineTo(o.x, H);
+      ctx.moveTo(o.x + o.w, GROUND_Y - 1);
+      ctx.lineTo(o.x + o.w, H);
+      ctx.stroke();
+
+      // Тонкая внешняя подсветка (вместо shadowBlur)
+      ctx.strokeStyle = 'rgba(0, 255, 0, 0.25)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(o.x, GROUND_Y - 1);
+      ctx.lineTo(o.x, H);
+      ctx.moveTo(o.x + o.w, GROUND_Y - 1);
+      ctx.lineTo(o.x + o.w, H);
+      ctx.stroke();
+
+      // Цифры внутри ямы — ДЕТЕРМИНИРОВАННЫЕ (по позиции), без Math.random
+      ctx.fillStyle = 'rgba(0, 255, 0, 0.22)';
+      ctx.font = '9px monospace';
+      const baseX = Math.floor(o.x);
+      for (let yy = GROUND_Y + 12; yy < H; yy += 16) {
+        for (let xx = o.x + 6; xx < o.x + o.w - 4; xx += 12) {
+          const idx = (Math.floor(xx) + yy + baseX) & 7;
+          ctx.fillText(pitDigitsCache[idx], xx, yy);
+        }
+      }
+    }
+  }
+
+  function drawPlayer() {
+    const frame = player.ducking ? player.duckFrame : player.frame;
+    const top = playerTop();
+    const h = player.ducking ? 26 : player.h;
+    const cellH = h / frame.length;
+
+    // Единый стиль без shadowBlur на каждом символе
+    ctx.font = 'bold 12px monospace';
+    ctx.fillStyle = '#0f0';
+    ctx.textBaseline = 'top';
+
+    for (let r = 0; r < frame.length; r++) {
+      const row = frame[r];
+      for (let c = 0; c < row.length; c++) {
+        const ch = row[c];
+        if (ch === ' ') continue;
+        ctx.fillText(ch, player.x + c * 5.5, top + r * cellH);
+      }
+    }
+    ctx.textBaseline = 'alphabetic';
+
+    // Свечение игрока — один полупрозрачный прямоугольник позади (дешевле)
+    // (опционально, для акцента)
+    // Тень на полу
+    if (!player.jumping) {
+      ctx.fillStyle = 'rgba(0, 255, 0, 0.4)';
+      ctx.fillRect(player.x + 4, GROUND_Y - 2, player.w - 8, 3);
+    } else {
+      const dist = GROUND_Y - player.footY;
+      const alpha = Math.max(0.05, 0.4 - dist / 400);
+      ctx.fillStyle = `rgba(0, 255, 0, ${alpha})`;
+      ctx.fillRect(player.x + 8, GROUND_Y - 2, player.w - 16, 3);
+    }
+  }
+
+  function drawObstacles() {
+    // Общий шрифт и цвет — выставляем один раз
+    ctx.font = 'bold 12px monospace';
+    ctx.textBaseline = 'alphabetic';
+
+    for (const o of obstacles) {
+      if (o.type === 'pit') continue;
+
+      ctx.fillStyle = o.type === 'air' ? '#8f8' : '#0f0';
+
+      for (let r = 0; r < o.digits.length; r++) {
+        const line = o.digits[r];
+        for (let c = 0; c < line.length; c++) {
+          ctx.fillText(line[c], o.x + c * 7, o.y + r * 14 + 12);
+        }
+      }
+
+      if (o.type === 'ground') {
+        ctx.fillStyle = 'rgba(0, 255, 0, 0.5)';
+        ctx.fillRect(o.x, GROUND_Y - 2, o.w, 2);
+      } else if (o.type === 'air') {
+        // Нить от потолка (без shadowBlur)
+        ctx.strokeStyle = 'rgba(0, 255, 0, 0.3)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(o.x + o.w / 2, 0);
+        ctx.lineTo(o.x + o.w / 2, o.y);
+        ctx.stroke();
+        // Нижняя кромка-предупреждение
+        ctx.fillStyle = 'rgba(150, 255, 150, 0.6)';
+        ctx.fillRect(o.x, o.y + o.h - 2, o.w, 2);
+      }
+    }
+  }
+
+  function drawParticles() {
+    if (particles.length === 0) return;
+    ctx.font = '12px monospace';
+    for (const p of particles) {
+      ctx.fillStyle = `rgba(0, 255, 0, ${p.life})`;
+      ctx.fillText(p.ch, p.x, p.y);
+    }
+  }
+
+  // ---------- Логика ----------
+  function update(dt) {
+    frameCount++;
+
+    if (gameState === 'playing' || gameState === 'menu') {
+      player.vy += GRAVITY;
+      player.footY += player.vy;
+      if (player.footY >= GROUND_Y) {
+        player.footY = GROUND_Y;
+        player.vy = 0;
+        player.jumping = false;
+      }
+    }
+
+    if (gameState !== 'playing') return;
+
+    spawnTimer++;
+    const spawnInterval = Math.max(50, 110 - speed * 3);
+    if (spawnTimer > spawnInterval) {
+      spawnTimer = 0;
+      spawnObstacle();
+    }
+
+    for (let i = obstacles.length - 1; i >= 0; i--) {
+      const o = obstacles[i];
+      o.x -= speed;
+
+      if (o.type === 'ground' || o.type === 'air') {
+        const px = player.x + 5;
+        const py = playerTop() + 4;
+        const pw = player.w - 10;
+        const ph = (player.ducking ? 26 : player.h) - 6;
+        if (px < o.x + o.w && px + pw > o.x && py < o.y + o.h && py + ph > o.y) {
+          gameOver();
+          return;
+        }
+      } else if (o.type === 'pit') {
+        const playerOnGround = player.footY >= GROUND_Y - 1;
+        const px = player.x + 6;
+        const pw = player.w - 12;
+        if (playerOnGround && px < o.x + o.w - 4 && px + pw > o.x + 4) {
+          gameOver();
+          return;
+        }
+      }
+
+      if (!o.passed && o.x + o.w < player.x) {
+        o.passed = true;
+        score += 10;
+        hud.textContent = 'SCORE: ' + String(Math.floor(score)).padStart(5, '0');
+        // Ограничим частицы наград
+        for (let k = 0; k < 3; k++) {
+          particles.push({
+            x: player.x + player.w,
+            y: player.footY - 10,
+            vx: 1 + Math.random() * 2,
+            vy: -1 - Math.random() * 2,
+            life: 1,
+            ch: String(Math.floor(Math.random() * 10))
+          });
+        }
+      }
+
+      if (o.x + o.w < -20) obstacles.splice(i, 1);
+    }
+
+    speed += 0.0015;
+    score += 0.05;
+    hud.textContent = 'SCORE: ' + String(Math.floor(score)).padStart(5, '0');
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.15;
+      p.life -= 0.03;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function gameOver() {
+    gameState = 'over';
+    const finalScore = Math.floor(score);
+    if (finalScore > highScore) highScore = finalScore;
+    overlay.classList.remove('hidden');
+    overlay.innerHTML = `
+      <h1>GAME OVER</h1>
+      <p class="score-final">СЧЁТ: ${String(finalScore).padStart(5, '0')}</p>
+      <p>РЕКОРД: ${String(highScore).padStart(5, '0')}</p>
+      <p>ПРОБЕЛ / КЛИК — ЗАНОВО</p>
+    `;
+  }
+
+  // ---------- Главный цикл с RAF и дельтой времени ----------
+  let lastT = performance.now();
+
+  function loop(now) {
+    const dt = Math.min((now - lastT) / 1000, 0.05); // clamp для стабильности
+    lastT = now;
+
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    drawMatrixBg(dt);
+    drawGround();
+    drawPits();
+    drawObstacles();
+    drawPlayer();
+    drawParticles();
+
+    update(dt);
+
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Управление ----------
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+      e.preventDefault();
+      jump();
+    }
+    if ((e.code === 'ArrowDown' || e.code === 'KeyS') && gameState === 'playing') {
+      e.preventDefault();
+      player.ducking = true;
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+      player.ducking = false;
+    }
+  });
+
+  canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); jump(); });
+  window.addEventListener('touchstart', (e) => { e.preventDefault(); jump(); }, { passive: false });
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
